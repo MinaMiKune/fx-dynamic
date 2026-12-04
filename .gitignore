@@ -7,5 +7,6 @@ data/*
 server.log
 .shots/
 .chrome-profile/
+.tmp-*/
 .DS_Store
 *.local

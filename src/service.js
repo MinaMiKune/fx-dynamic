@@ -109,6 +109,7 @@ export class RateService {
       );
       if (fresh.source === 'ecb' && richRecent) {
         this.state.ok = true;
+        this.state.error = null;
         this.state.degraded = true;
         this.state.polls += 1;
         this.state.nextPollAt = Date.now() + config.pollMs;
@@ -172,8 +173,15 @@ export class RateService {
     } catch (error) {
       this.state.ok = false;
       this.state.error = error.message;
+      this.state.nextPollAt = Date.now() + config.pollMs;
       console.error('[poll] 抓取失败：', error.message);
-      this.broadcast('status', { ok: false, error: error.message, ts: Date.now() });
+      // 带上 nextPollAt，前端倒计时不会卡在 00:00
+      this.broadcast('status', {
+        ok: false,
+        error: error.message,
+        ts: Date.now(),
+        nextPollAt: this.state.nextPollAt,
+      });
     } finally {
       this.state.nextPollAt = Date.now() + config.pollMs;
     }
@@ -383,6 +391,7 @@ export class RateService {
     };
     req.on('close', cleanup);
     req.on('aborted', cleanup);
+    res.on('close', cleanup);
     res.on('error', cleanup);
   }
 
@@ -418,6 +427,11 @@ export class RateService {
         client.res.write(`: ping ${Date.now()}\n\n`);
       } catch {
         this.clients.delete(client);
+        try {
+          client.res.end();
+        } catch {
+          /* 已断开 */
+        }
       }
     }
   }

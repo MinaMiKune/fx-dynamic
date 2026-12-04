@@ -22,6 +22,9 @@ RUN mkdir -p /data \
     && adduser -u 10001 -S fx -G fx \
     && chown -R fx:fx /data /app
 
+# 构建期就验证内置 SQLite 可用（Node 22 早期版本需要 --experimental-sqlite，早点暴露别等到运行）
+RUN node --disable-warning=ExperimentalWarning -e "const { DatabaseSync } = require('node:sqlite'); const db = new DatabaseSync(':memory:'); db.exec('CREATE TABLE t (x INTEGER)'); db.close(); console.log('node:sqlite ok');"
+
 USER 10001:10001
 EXPOSE 8787
 

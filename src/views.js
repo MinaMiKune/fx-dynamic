@@ -66,9 +66,9 @@ function boardTile(item) {
        </svg>`
     : '<svg class="spark" viewBox="0 0 100 26" aria-hidden="true"></svg>';
 
-  return `<article class="tile" data-base="${item.base}" data-quote="${item.quote}">
+  return `<article class="tile" data-base="${esc(item.base)}" data-quote="${esc(item.quote)}">
     <header class="tile-head">
-      <span class="pair">${item.base}<i>/</i>${item.quote}</span>
+      <span class="pair">${esc(item.base)}<i>/</i>${esc(item.quote)}</span>
       <span class="pair-name">${esc(nameOf(item.base))}/${esc(nameOf(item.quote))}</span>
     </header>
     <div class="tile-rate ${dir}" data-role="rate">${formatRate(item.rate, item.quote)}</div>
@@ -83,14 +83,14 @@ function watchRow(item) {
   const up = (item.pct ?? 0) > 0;
   const down = (item.pct ?? 0) < 0;
   const dir = up ? 'up' : down ? 'down' : 'flat';
-  return `<li class="watch-row" data-base="${item.base}" data-quote="${item.quote}">
+  return `<li class="watch-row" data-base="${esc(item.base)}" data-quote="${esc(item.quote)}">
     <button class="watch-main" type="button" data-role="pick">
-      <span class="watch-pair">${item.base}<i>/</i>${item.quote}</span>
+      <span class="watch-pair">${esc(item.base)}<i>/</i>${esc(item.quote)}</span>
       <span class="watch-name">${esc(nameOf(item.base))}/${esc(nameOf(item.quote))}</span>
     </button>
     <span class="watch-rate ${dir}" data-role="rate">${formatRate(item.rate, item.quote)}</span>
     <span class="watch-delta ${dir}" data-role="delta">${item.pct == null ? '—' : formatPct(item.pct)}</span>
-    <button class="icon-x" type="button" data-role="remove" aria-label="移除 ${item.base}/${item.quote}">×</button>
+    <button class="icon-x" type="button" data-role="remove" aria-label="移除 ${esc(item.base)}/${esc(item.quote)}">×</button>
   </li>`;
 }
 
@@ -100,11 +100,11 @@ function alertRow(alert) {
   const rate = Number.isFinite(raw) ? raw : null;
   const rateText = rate == null ? '—' : formatRate(rate, alert.quote);
   return `<li class="alert-row${triggered ? ' is-triggered' : ''}" data-id="${alert.id}"
-      data-base="${alert.base}" data-quote="${alert.quote}" data-dir="${alert.dir}" data-target="${alert.target}">
+      data-base="${esc(alert.base)}" data-quote="${esc(alert.quote)}" data-dir="${esc(alert.dir)}" data-target="${esc(alert.target)}">
     <span class="alert-dot" aria-hidden="true"></span>
     <div class="alert-main">
       <div class="alert-line">
-        <b>${alert.base}/${alert.quote}</b>
+        <b>${esc(alert.base)}/${esc(alert.quote)}</b>
         <span class="alert-cond">${alert.dir === 'above' ? '≥' : '≤'} ${formatRate(alert.target, alert.quote)}</span>
         <span class="badge ${triggered ? 'badge-hit' : 'badge-idle'}">${triggered ? '已触发' : '监控中'}</span>
       </div>

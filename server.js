@@ -9,7 +9,14 @@ import { stripQuarantined } from './src/provider.js';
 import { RateService } from './src/service.js';
 import { renderError, renderPage } from './src/views.js';
 
-const store = new Store();
+let store;
+try {
+  store = new Store();
+} catch (error) {
+  console.error(`[fx] 数据库无法打开：${error.message}`);
+  console.error(`[fx] 路径 ${config.dbPath}；Docker 部署请确认宿主数据目录属主为 10001:10001`);
+  process.exit(1);
+}
 const service = new RateService(store);
 const startedAt = Date.now();
 
@@ -26,9 +33,16 @@ const MIME = {
 
 /* ---------------- 基础工具 ---------------- */
 
+/** 统一响应头：禁嗅探 + 同源 referrer，页面与接口都带 */
+const BASE_HEADERS = {
+  'x-content-type-options': 'nosniff',
+  'referrer-policy': 'same-origin',
+};
+
 const json = (res, status, payload) => {
   const body = JSON.stringify(payload);
   res.writeHead(status, {
+    ...BASE_HEADERS,
     'content-type': 'application/json; charset=utf-8',
     'cache-control': 'no-store',
     'content-length': Buffer.byteLength(body),
@@ -38,6 +52,7 @@ const json = (res, status, payload) => {
 
 const html = (res, status, body) => {
   res.writeHead(status, {
+    ...BASE_HEADERS,
     'content-type': 'text/html; charset=utf-8',
     'cache-control': 'no-cache',
     'content-length': Buffer.byteLength(body),
@@ -45,29 +60,43 @@ const html = (res, status, body) => {
   res.end(body);
 };
 
+/** 带 HTTP 状态码的输入错误：由最外层统一转成 4xx，而不是 500 */
+const inputError = (message, status) => Object.assign(new Error(message), { status });
+
 function readBody(req, limit = 64 * 1024) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let size = 0;
+    let settled = false;
     req.on('data', (chunk) => {
+      if (settled) return;
       size += chunk.length;
       if (size > limit) {
-        reject(new Error('请求体过大'));
-        req.destroy();
+        settled = true;
+        chunks.length = 0;
+        // 丢弃剩余数据而不是 destroy：让客户端能收到 413 而不是连接被重置
+        req.resume();
+        reject(inputError('请求体过大', 413));
         return;
       }
       chunks.push(chunk);
     });
     req.on('end', () => {
+      if (settled) return;
+      settled = true;
       const raw = Buffer.concat(chunks).toString('utf8');
       if (!raw) return resolve({});
       try {
         resolve(JSON.parse(raw));
       } catch {
-        reject(new Error('请求体不是合法 JSON'));
+        reject(inputError('请求体不是合法 JSON', 400));
       }
     });
-    req.on('error', reject);
+    req.on('error', (error) => {
+      if (settled) return;
+      settled = true;
+      reject(error);
+    });
   });
 }
 
@@ -76,7 +105,15 @@ function parseCookies(header = '') {
   for (const part of header.split(';')) {
     const index = part.indexOf('=');
     if (index < 0) continue;
-    out[part.slice(0, index).trim()] = decodeURIComponent(part.slice(index + 1).trim());
+    const key = part.slice(0, index).trim();
+    if (!key) continue;
+    const raw = part.slice(index + 1).trim();
+    try {
+      out[key] = decodeURIComponent(raw);
+    } catch {
+      // 畸形百分号编码：保留原文，不能让整站因一个坏 cookie 变 500
+      out[key] = raw;
+    }
   }
   return out;
 }
@@ -88,27 +125,48 @@ function resolveDevice(req, res) {
   let device = cookies.fx_did;
   if (!device || !DEVICE_RE.test(device)) {
     device = crypto.randomUUID();
+    req.fxNewDevice = true;
+    // 反代转发 https 时补 Secure，避免 token 在明文连接里回传
+    const proto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim();
+    const secure = proto === 'https' ? '; Secure' : '';
     res.setHeader(
       'set-cookie',
-      `fx_did=${device}; Path=/; Max-Age=31536000; SameSite=Lax; HttpOnly`,
+      `fx_did=${device}; Path=/; Max-Age=31536000; SameSite=Lax; HttpOnly${secure}`,
     );
   }
   return device;
 }
 
+/** 真实客户端 IP：取 X-Forwarded-For 最后一段（本机 nginx 追加的那一段） */
+function clientIp(req) {
+  const xff = String(req.headers['x-forwarded-for'] || '');
+  const last = xff.split(',').pop().trim();
+  return last || req.socket.remoteAddress || 'unknown';
+}
+
 /** 写请求限流：每设备每分钟 30 次 */
 const writeBuckets = new Map();
-function allowWrite(device) {
+function hitBucket(key, limit = 30) {
   const now = Date.now();
-  const bucket = writeBuckets.get(device) || { reset: now + 60_000, count: 0 };
+  const bucket = writeBuckets.get(key) || { reset: now + 60_000, count: 0 };
   if (now > bucket.reset) {
     bucket.reset = now + 60_000;
     bucket.count = 0;
   }
   bucket.count += 1;
-  writeBuckets.set(device, bucket);
+  writeBuckets.set(key, bucket);
   if (writeBuckets.size > 5000) writeBuckets.clear();
-  return bucket.count <= 30;
+  return bucket.count <= limit;
+}
+
+/**
+ * 新设备（没有 fx_did）的写请求同时按来源 IP 计数：
+ * 否则脚本只要不带 cookie 就能每次换一个设备身份，绕过限流无限建数据。
+ */
+function allowWrite(req, device) {
+  const okDevice = hitBucket(`d:${device}`);
+  if (!req.fxNewDevice) return okDevice;
+  return hitBucket(`ip:${clientIp(req)}`) && okDevice;
 }
 
 function serveStatic(req, res, pathname) {
@@ -133,6 +191,7 @@ function serveStatic(req, res, pathname) {
     return true;
   }
   res.writeHead(200, {
+    ...BASE_HEADERS,
     'content-type': MIME[path.extname(target)] || 'application/octet-stream',
     'cache-control': 'public, max-age=300',
     etag,
@@ -198,6 +257,13 @@ async function handle(req, res) {
     return;
   }
 
+  // 页面用内联 data-uri 图标，浏览器仍会请求 /favicon.ico：直接 204，别写进日志
+  if (pathname === '/favicon.ico') {
+    res.writeHead(204, { 'cache-control': 'public, max-age=86400' });
+    res.end();
+    return;
+  }
+
   if (pathname.startsWith('/api/')) {
     const device = resolveDevice(req, res);
 
@@ -236,7 +302,7 @@ async function handle(req, res) {
     }
 
     if (pathname === '/api/watch' && method === 'POST') {
-      if (!allowWrite(device)) {
+      if (!allowWrite(req, device)) {
         json(res, 429, { error: '操作过于频繁，请稍后再试' });
         return;
       }
@@ -259,6 +325,10 @@ async function handle(req, res) {
     }
 
     if (pathname === '/api/watch' && method === 'DELETE') {
+      if (!allowWrite(req, device)) {
+        json(res, 429, { error: '操作过于频繁，请稍后再试' });
+        return;
+      }
       const body = await readBody(req);
       const base = String(body.base || searchParams.get('base') || '').toUpperCase();
       const quote = String(body.quote || searchParams.get('quote') || '').toUpperCase();
@@ -282,7 +352,7 @@ async function handle(req, res) {
     }
 
     if (pathname === '/api/alerts' && method === 'POST') {
-      if (!allowWrite(device)) {
+      if (!allowWrite(req, device)) {
         json(res, 429, { error: '操作过于频繁，请稍后再试' });
         return;
       }
@@ -321,11 +391,19 @@ async function handle(req, res) {
     if (alertAction) {
       const id = Number(alertAction[1]);
       if (alertAction[2] === 'rearm' && method === 'POST') {
+        if (!allowWrite(req, device)) {
+          json(res, 429, { error: '操作过于频繁，请稍后再试' });
+          return;
+        }
         const ok = store.rearmAlert(device, id);
         json(res, ok ? 200 : 404, ok ? { ok: true } : { error: '提醒不存在' });
         return;
       }
       if (method === 'DELETE') {
+        if (!allowWrite(req, device)) {
+          json(res, 429, { error: '操作过于频繁，请稍后再试' });
+          return;
+        }
         const ok = store.deleteAlert(device, id);
         json(res, ok ? 200 : 404, ok ? { ok: true } : { error: '提醒不存在' });
         return;
@@ -354,9 +432,13 @@ async function handle(req, res) {
 
 const server = http.createServer((req, res) => {
   handle(req, res).catch((error) => {
-    console.error('[http] 处理失败', req.method, req.url, error);
-    if (!res.headersSent) json(res, 500, { error: '服务内部错误' });
-    else res.end();
+    const status = Number.isInteger(error?.status) ? error.status : 500;
+    if (status >= 500) console.error('[http] 处理失败', req.method, req.url, error);
+    if (!res.headersSent) {
+      json(res, status, { error: status >= 500 ? '服务内部错误' : error.message });
+    } else {
+      res.end();
+    }
   });
 });
 

@@ -2,8 +2,10 @@
 
 自托管的实时汇率服务：Node.js 单进程提供 SSR 页面、REST 接口与 SSE 推送，SQLite 存储日线与盘中快照，前端零构建、运行时不依赖任何 npm 包。
 
+- 线上实例：<https://fx.deepdarkfantastic.top>
 - 代码仓库：<https://github.com/MinaMiKune/fx-dynamic>
 - 完整部署 runbook（Nginx 全文、证书续期、排错表）：[docs/部署手册.md](docs/部署手册.md)
+- 币种覆盖与可信度说明：[docs/币种清单.md](docs/币种清单.md)
 
 本文只覆盖部署与运维。架构说明、接口清单看代码。
 

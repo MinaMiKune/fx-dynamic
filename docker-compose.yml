@@ -4,6 +4,7 @@ services:
     image: fx-dynamic:1.0.0
     container_name: fx-dynamic
     restart: unless-stopped
+    init: true
     environment:
       TZ: Asia/Shanghai
       # 上游按天更新，15 分钟一轮已足够；想更"活"可调到 300000（5 分钟）

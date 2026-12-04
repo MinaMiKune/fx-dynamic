@@ -141,6 +141,9 @@
   }
 
   function setPair(base, quote, { silent = false } = {}) {
+    // 冷启动/降级时下拉可能没有该币种（比如自选里存的、当前源没返回），补一个 option
+    ensureOption(fromEl, base);
+    ensureOption(toEl, quote);
     state.from = base;
     state.to = quote;
     fromEl.value = base;
@@ -151,6 +154,25 @@
     chart.quote = quote;
     updateChartTitle();
     if (!silent) loadChart();
+  }
+
+  function ensureOption(select, code) {
+    if (!select || !code) return;
+    if (Array.from(select.options).some((option) => option.value === code)) return;
+    const option = document.createElement('option');
+    option.value = code;
+    option.textContent = NAMES[code] ? `${code} · ${NAMES[code]}` : code;
+    const group = select.querySelector('optgroup[label="全部"]');
+    (group || select).appendChild(option);
+  }
+
+  /** 上游回来新币种时把四个下拉补齐，避免选项与数据不一致 */
+  function syncCurrencyOptions(rates) {
+    const codes = Object.keys(rates || {});
+    if (!codes.length) return;
+    for (const select of [fromEl, toEl, $('#alertFrom'), $('#alertTo')]) {
+      for (const code of codes) ensureOption(select, code);
+    }
   }
 
   function readAmount() {
@@ -512,8 +534,16 @@
     }
   }
 
+  let statsKey = '';
+
   function renderChartStats(data) {
     const box = $('#chartStats');
+    // 鼠标移动会重绘，统计条内容没变就别重排 DOM
+    const key = data?.stats
+      ? `${chart.range}|${data.base}${data.quote}|${data.stats.points}|${data.stats.last}|${data.stats.pct}|${data.source}|${data.note || ''}`
+      : 'none';
+    if (key === statsKey) return;
+    statsKey = key;
     if (!data || !data.stats) {
       box.innerHTML = '<span class="muted">暂无统计</span>';
       $('#chartSub').textContent = '—';
@@ -767,6 +797,14 @@
       state.rates = data.rates;
       state.ts = data.ts;
       state.asOf = data.asOf;
+      syncCurrencyOptions(state.rates);
+      // 首屏在下游数据就绪前渲染，下拉会是空的：这里补默认对，否则 UI 永远算不出结果
+      if (!state.from || !Number.isFinite(cross(state.rates, state.from, state.to))) {
+        const codes = Object.keys(state.rates);
+        const base = codes.includes('USD') ? 'USD' : codes[0];
+        const quote = codes.includes('CNY') && base !== 'CNY' ? 'CNY' : codes.find((code) => code !== base) || base;
+        setPair(base, quote, { silent: Boolean(chart.data) });
+      }
       compute();
     }
     if (data.nextPollAt) state.nextPollAt = data.nextPollAt;
@@ -774,15 +812,16 @@
       state.board = data.board;
       renderBoard(data.board);
     }
-    if (data.currencyCount) {
-      $('#sourcePill').textContent = data.source || 'live';
+    if (data.source) {
+      $('#sourcePill').textContent = data.source;
     }
     $('#updatedAt').textContent = hhmm(state.ts);
   }
 
+  let reconnecting = false;
+
   function connect() {
-    if (!('EventSource' in window)) {
-      setLive('open', '轮询模式');
+    if (!('EventSource' in window)) {      setLive('open', '轮询模式');
       setInterval(async () => {
         const res = await fetch('/api/rates');
         applySnapshot(await res.json());
@@ -814,6 +853,7 @@
     es.addEventListener('status', (event) => {
       const data = JSON.parse(event.data);
       setLive('lost', '上游异常');
+      if (data.nextPollAt) state.nextPollAt = data.nextPollAt;
       if (data.error) toast({ title: '上游抓取失败', text: data.error, kind: 'error' });
     });
 
@@ -835,7 +875,13 @@
     es.addEventListener('error', () => {
       if (es.readyState === EventSource.CLOSED) {
         setLive('lost', '连接断开');
-        setTimeout(connect, 5000);
+        // 只允许一个重连定时器，否则连续 error 会叠出多条 SSE 连接
+        if (reconnecting) return;
+        reconnecting = true;
+        setTimeout(() => {
+          reconnecting = false;
+          connect();
+        }, 5000);
       } else {
         setLive('connecting', '重连中');
       }

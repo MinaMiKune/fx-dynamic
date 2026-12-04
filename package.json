@@ -4,6 +4,7 @@
   "private": true,
   "type": "module",
   "description": "汇率转换（FX Dynamic）：Node 22 零依赖 SSR + SQLite 时序库 + SSE 实时推送",
+  "license": "MIT",
   "repository": {
     "type": "git",
     "url": "https://github.com/MinaMiKune/fx-dynamic.git"

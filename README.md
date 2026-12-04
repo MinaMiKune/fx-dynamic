@@ -2,6 +2,11 @@
 
 静态版之后的重做版：**不再是"浏览器自己去拉 API"的静态页**，而是一个带后端、带数据库、能主动推送的服务。
 
+<p align="center">
+  <img src="docs/assets/preview-desktop.jpg" width="72%" alt="桌面端：SSE 连接状态、实时牌价与走势图">
+  <img src="docs/assets/preview-mobile.jpg" width="20%" alt="移动端">
+</p>
+
 ```
 浏览器                         Node 22 单进程                       上游
   │  ① SSR 直出首屏（含汇率表）        │                                │
@@ -160,6 +165,7 @@ fx-dynamic/
 ├─ scripts/backup.mjs      # 在线备份（sqlite backup API）
 ├─ scripts/verify-rates.mjs # 多源交叉核对（覆盖率 + 偏差 + 异常币种）
 ├─ docs/部署手册.md         # 生产部署 runbook（通用版，可直接公开）
+├─ docs/assets/            # README 预览图
 ├─ docs/币种清单.md         # 163 种清单 + 下架原因与判定规则
 ├─ deploy/nginx.conf      # 反代示例（含 SSE 配置）
 ├─ Dockerfile / docker-compose.yml
@@ -178,3 +184,7 @@ fx-dynamic/
    剩余 `IRR` 属官方价 vs 市场价双轨（−5%），保留官方口径并在核对脚本里标为"已知差异"。
    其余币种偏差中位数 0.1% 量级。完整清单与逐条原因见 [docs/币种清单.md](docs/币种清单.md)。
 6. `node:sqlite` 在 Node 22 仍标记 experimental，启动脚本已用 `--disable-warning` 静音；接口稳定，官方承诺在 24 转正。
+
+## 许可证
+
+[MIT](LICENSE) © 2026 MinaMiKune

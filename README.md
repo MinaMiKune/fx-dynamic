@@ -1,190 +1,308 @@
 # 汇率转换 · FX Dynamic
 
-静态版之后的重做版：**不再是"浏览器自己去拉 API"的静态页**，而是一个带后端、带数据库、能主动推送的服务。
+自托管的实时汇率服务：Node.js 单进程提供 SSR 页面、REST 接口与 SSE 推送，SQLite 存储日线与盘中快照，前端零构建、运行时不依赖任何 npm 包。
 
-<p align="center">
-  <img src="docs/assets/preview-desktop.jpg" width="72%" alt="桌面端：SSE 连接状态、实时牌价与走势图">
-  <img src="docs/assets/preview-mobile.jpg" width="20%" alt="移动端">
-</p>
+- 代码仓库：<https://github.com/MinaMiKune/fx-dynamic>
+- 完整部署 runbook（Nginx 全文、证书续期、排错表）：[docs/部署手册.md](docs/部署手册.md)
 
-```
-浏览器                         Node 22 单进程                       上游
-  │  ① SSR 直出首屏（含汇率表）        │                                │
-  │ ───────────────────────────────▶ │  RateService 每 15 分钟抓取 ──▶ er-api / ECB
-  │  ② SSE 长连接订阅变更               │        │                       │
-  │ ◀─────────────────────────────── │        ▼                       │
-  │      rates / alert 事件            │   SQLite（日线 + 盘中快照）      │
-  │  ③ 转换、走势、自选、提醒通过 API   │        │                       │
-  │ ◀──────────────────────────────▶ │  提醒判定 / 历史查询             │
-```
+本文只覆盖部署与运维。架构说明、接口清单看代码。
 
-## 与静态版的关键差异
+## 1. 运行环境要求
 
-| 能力 | 静态版 | 本项目 |
-| --- | --- | --- |
-| 首屏 | HTML 空壳，JS 拉到数据才有内容 | **服务端渲染**，关掉 JS 也能看到当日牌价 |
-| 数据链路 | 浏览器直连上游 / Edge Function 代理 | 后端聚合 + 服务端缓存 + 定时采集入库，前端只读同源接口 |
-| 历史走势 | 仅 ECB 的 30 种货币 | **自有 SQLite 时序库**（首启回填 ECB 一年，之后逐日累积），并补充盘中快照 |
-| 更新方式 | 打开页面才请求 | **SSE 服务端主动推送**，右上角状态灯 + 下次采集倒计时 |
-| 到价提醒 | 页面开着才轮询，关掉就失效 | **服务端判定**，命中即落库并推送（页面刷新/多标签一致） |
-| 自选 | localStorage，单浏览器 | 服务端按设备 cookie 存储，多标签同步 |
-| 部署 | 纯静态托管（Pages） | 任意能跑 Node 的机器 / Docker，带数据库文件 |
+| 项目 | 要求 |
+| --- | --- |
+| 操作系统 | Linux（Debian 13 实测）；Windows / macOS 可用于本地验证 |
+| Node.js | **≥ 22.5.0**（使用内置 `node:sqlite` 与全局 `fetch`） |
+| 容器方案 | Docker + Compose v2（`docker compose` 子命令） |
+| 内存 | ≥ 1 GB |
+| 磁盘 | 稳态 1–2 MB（256 天日线实测 200 KB，另加 3 天盘中快照与 WAL） |
+| 出网 | 443 可达 `open.er-api.com`（主源）、`api.frankfurter.dev`（兜底与历史） |
+| 入网端口 | 8787（默认只绑 `127.0.0.1`，对外由 Nginx 反代） |
+| 外部依赖 | 无数据库、无 Redis、无消息队列、无需任何 API Key |
 
-## 技术选型（为什么零依赖）
+## 2. 依赖与版本约束
 
-- **运行时**：Node.js ≥ 22.5，只用内置模块 `node:http`、`node:sqlite`、`node:fetch`。
-- **存储**：SQLite（WAL 模式），单文件 `data/fx.db`，备份就是拷文件。
-- **渲染**：手写模板字符串做 SSR，首屏直出 8 组牌价 + 内联 SVG 迷你走势，无需等 JS。
-- **推送**：SSE（`text/event-stream`）而不是 WebSocket——汇率是单向广播，SSE 更轻、断线自动重连、穿透代理更省心。
-- **图表**：Canvas 手绘（DPR 适配、渐变面积、悬停十字线），不引 Chart.js。
-- **零 `npm install`**：没有供应链风险，没有 `node_modules`，容器镜像小、启动快，`node server.js` 就是全部。
+- **npm 依赖：0 个**。`package.json` 的 `dependencies` 为空，不需要 `npm install`。
+- **运行使用的内置模块**：`node:http`、`node:sqlite`、`node:crypto`、全局 `fetch`。
+- **Node 下限 22.5.0**（`engines` 字段）；`node:sqlite` 在 22.x 仍标记 experimental，启动命令已加
+  `--disable-warning=ExperimentalWarning` 静默该告警。
+- **容器镜像**：`node:22-alpine`；容器内以 **uid/gid 10001** 运行，宿主数据目录需按此属主授权。
+- **前端**：原生 HTML/CSS/JS，无构建步骤、无 CDN 依赖。
+- **上游数据源**：免费且无需密钥；上游返回 166 个货币代码，本站上线 163 个（3 个因数据不可信下架，
+  见 [docs/币种清单.md](docs/币种清单.md)）。
 
-## 快速开始
+## 3. 配置项
 
-```bash
-cd fx-dynamic
-node --version          # 需要 ≥ 22.5.0
-npm start               # 或 node --disable-warning=ExperimentalWarning server.js
-# → http://localhost:8787
-```
+全部通过环境变量配置，**没有任何密钥/Token 类参数**（上游免鉴权）。不要往 compose 或镜像里写凭据。
 
-首次启动会做两件事：回填 ECB 近一年日线（约 250 条，几秒），然后立即抓一次实时汇率。之后每 15 分钟一轮。
+| 变量 | 默认值 | 生产建议 | 说明 |
+| --- | --- | --- | --- |
+| `PORT` | `8787` | `8787` | 容器内监听端口 |
+| `HOST` | `0.0.0.0` | `0.0.0.0` | 容器内必须 `0.0.0.0`，对外暴露范围由端口映射/反代控制 |
+| `FX_DATA_DIR` | `./data` | `/data` | 镜像内数据目录，靠 volume 映射到宿主 |
+| `FX_DB` | `$FX_DATA_DIR/fx.db` | 不设 | 仅在需要自定义库文件路径时使用 |
+| `FX_POLL_MS` | `900000` | `900000` | 上游采集间隔（毫秒）；上游按交易日更新，不建议小于 `300000` |
+| `FX_UPSTREAM_TIMEOUT` | `12000` | `12000` | 单次上游请求超时（毫秒） |
+| `FX_BACKUP_DIR` | `<data>/backups` | 不设 | 备份输出目录 |
+| `FX_BACKUP_KEEP_DAYS` | `14` | `14` | 备份保留天数 |
+| `TZ` | 系统时区 | `Asia/Shanghai` | 影响日志与页面时间显示 |
 
-```bash
-npm run smoke           # 37 项端到端断言：SSR / 行情 / 历史 / 自选 / 提醒 / SSE / 错误路由
-npm run test:sse        # SSE 推送链路确定性验证（4 秒轮询的临时实例，验证 rates→alert 时序）
-node scripts/backup.mjs # 在线备份：SQLite backup API 出单文件快照，不停服务
-npm run verify:rates    # 三家独立源交叉核对 163 个币种，>5% 偏离会以退出码 1 报出来
-```
+部署相关的固定约定：
 
-## 环境变量
+- 容器内数据目录固定为 `/data`，**改 `FX_DATA_DIR` 时必须同步改 volume 映射**，否则数据写丢。
+- `docker-compose.yml` 默认 `ports: 127.0.0.1:8787:8787`，不要改成 `0.0.0.0` 除非明确要做无域名直连。
+- SSE 连接数上限 500（`src/config.js` 的 `maxClients`），单实例内存态。
 
-| 变量 | 默认 | 说明 |
-| --- | --- | --- |
-| `PORT` | `8787` | 监听端口 |
-| `HOST` | `0.0.0.0` | 监听地址 |
-| `FX_DATA_DIR` | `./data` | 数据目录 |
-| `FX_DB` | `$FX_DATA_DIR/fx.db` | 数据库路径（优先级高于 `FX_DATA_DIR`） |
-| `FX_POLL_MS` | `900000` | 采集间隔（毫秒），最小建议 60s |
-| `FX_UPSTREAM_TIMEOUT` | `12000` | 单次上游请求超时 |
+## 4. 部署步骤
 
-## HTTP 接口
-
-| 方法 | 路径 | 说明 |
-| --- | --- | --- |
-| GET | `/` | SSR 首页（含首屏数据与 bootstrap JSON） |
-| GET | `/healthz` | 健康检查：上游状态、采集轮次、SSE 连接数、库统计 |
-| GET | `/api/rates` | 当前全量汇率（USD 基准）+ 行情板 |
-| GET | `/api/history?base=USD&quote=CNY&range=30D` | 走势；`range` ∈ `1D/7D/30D/90D/1Y` |
-| GET | `/api/watch` | 自选列表（带实时价与日涨跌） |
-| POST | `/api/watch` | `{base, quote}`，最多 12 组，幂等 |
-| DELETE | `/api/watch` | `{base, quote}` |
-| GET | `/api/alerts` | 提醒列表 |
-| POST | `/api/alerts` | `{base, quote, dir: above\|below, target}`；**创建即判定**，条件已满足会立刻返回 `triggered: true` |
-| POST | `/api/alerts/:id/rearm` | 已触发的提醒重新挂回监控 |
-| DELETE | `/api/alerts/:id` | 删除提醒 |
-| GET | `/api/stream` | SSE：`hello`（全量快照）、`rates`（采集后推送）、`alert`（本人提醒命中）、`status`（上游异常） |
-
-写接口按设备限流 30 次/分钟；货币码、方向、目标值均做白名单/正数校验；SQL 全部参数绑定；SSR 输出统一 HTML 转义。
-
-## 数据模型
-
-| 表 | 用途 | 关键点 |
-| --- | --- | --- |
-| `latest` | 最近一次全量汇率 | 单行表，冷启动时先渲染它，避免白屏 |
-| `daily(day, base, rates)` | 日线（USD 基准，JSON） | 每轮 upsert 当天，任意币种对由交叉汇率算出，保留 400 天 |
-| `ticks(ts, rates)` | 盘中快照 | 支撑 1D 视图，保留 3 天 |
-| `watchlist(device, base, quote)` | 自选 | 设备 cookie `fx_did` 隔离 |
-| `alerts(...)` | 提醒 | `triggered_at` 非空即已触发，`last_rate` 记录最近一次判定值 |
-| `events` | 提醒/系统事件流水 | 只留最近 500 条 |
-
-降级策略：主源 `open.er-api.com`（上游 166 个代码，本站下架 3 个后 **163 种**）失败时自动切 ECB/Frankfurter（30 币种），并用上一轮全量数据补齐缺失币种，界面不会突然少一大半选项。
-
-## 部署
-
-完整的服务器落地步骤（通用版：任意 Linux + Docker 主机可照做，含 Nginx 全文、证书、备份恢复、排错表）见
-**[docs/部署手册.md](docs/部署手册.md)**。文档不含任何具体主机/面板/厂商信息，可直接随仓库公开。
-下面是精简版。
-
-### Docker Compose（推荐）
+### 4.1 获取代码
 
 ```bash
+sudo git clone https://github.com/MinaMiKune/fx-dynamic.git /srv/fx-dynamic
+# 已有目录时改用增量同步（不要覆盖 data/）
+# rsync -av --delete --exclude 'data/**' --exclude '.shots/**' ./fx-dynamic/ user@host:/srv/fx-dynamic/
+```
+
+### 4.2 建数据目录并授权
+
+```bash
+sudo mkdir -p /srv/fx-dynamic/data
+sudo chown -R 10001:10001 /srv/fx-dynamic/data
+```
+
+> 必须先 clone 再建 `data/`：`git clone` 要求目标目录为空。
+
+### 4.3 调整 compose
+
+编辑 `/srv/fx-dynamic/docker-compose.yml`，生产环境只需确认三处：
+
+```yaml
+    volumes:
+      - /srv/fx-dynamic/data:/data   # 1. 指向宿主数据盘
+    ports:
+      - "127.0.0.1:8787:8787"        # 2. 只绑本机，由 Nginx 对外
+    environment:
+      TZ: Asia/Shanghai              # 3. 时区
+      FX_POLL_MS: "900000"           #    采集间隔
+```
+
+镜像已固定 `uid/gid 10001`，升级重建不会改变属主。
+
+### 4.4 启动
+
+```bash
+cd /srv/fx-dynamic
+docker compose up -d --build
+docker compose ps
+```
+
+### 4.5 首启检查
+
+首次启动会回填 ECB 近一年日线（约 250 条），随后立即抓取一次实时汇率，之后按 `FX_POLL_MS` 轮询。
+
+```bash
+docker logs --tail 30 fx-dynamic
+```
+
+正常日志：
+
+```
+[fx] 动态汇率服务已启动 → http://0.0.0.0:8787
+[fx] 数据库 /data/fx.db
+[fx] 已下架 3 个币种：ZWG, ZWL, SDG
+[backfill] 回填 ECB 日线 255 天
+```
+
+### 4.6 接入 Nginx 与 HTTPS
+
+80/443 已被现有 Nginx 占用时**复用它**，只新增一个站点配置；完整配置见
+[`deploy/nginx.conf`](deploy/nginx.conf) 与 [部署手册第 3 节](docs/部署手册.md)。
+
+```bash
+cd /srv/fx-dynamic
+sudo cp deploy/nginx.conf /etc/nginx/conf.d/fx-dynamic.conf
+# 改 server_name 与证书路径后
+sudo nginx -t && sudo systemctl reload nginx
+```
+
+反代必须保留下面几条——尤其是关闭缓冲，否则页面看着“不推送”：
+
+```nginx
+location = /api/stream {
+    proxy_pass http://127.0.0.1:8787;
+    proxy_http_version 1.1;
+    proxy_set_header Connection "";
+    proxy_buffering off;          # SSE 关键
+    proxy_read_timeout 1h;
+    add_header X-Accel-Buffering no always;
+}
+```
+
+证书可用 certbot 的 webroot 方式，续期后必须 reload Nginx：
+
+```bash
+sudo certbot certonly --webroot -w /var/www/html -d fx.example.com \
+  --deploy-hook 'systemctl reload nginx'   # -w 必须与站点根目录一致
+```
+
+### 4.7 无域名临时方案
+
+仅用于验证，没有 HTTPS，不要长期使用：
+
+```yaml
+    ports:
+      - "0.0.0.0:8787:8787"
+```
+
+放行安全组/防火墙 8787 后访问 `http://<服务器IP>:8787`。
+
+## 5. 启动与停止
+
+| 场景 | 命令 |
+| --- | --- |
+| 直接运行（需 Node ≥ 22.5） | `npm start` |
+| 等价命令 | `node --disable-warning=ExperimentalWarning server.js` |
+| 容器启动/重建 | `docker compose up -d --build` |
+| 查看状态 | `docker compose ps` |
+| 跟随日志 | `docker logs -f --tail 100 fx-dynamic` |
+| 重启 | `docker compose restart fx` |
+| 停止 | `docker compose stop fx` |
+| 查看版本 | `curl -s http://127.0.0.1:8787/healthz` 中的 `version` |
+
+## 6. 健康检查与验证
+
+### 6.1 健康检查
+
+```bash
+curl -s http://127.0.0.1:8787/healthz
+```
+
+```json
+{"ok":true,"uptime":15830,"source":"er-api","polls":1,"clients":1,
+ "db":{"path":"/data/fx.db","bytes":200000,"daily":256,"ticks":6,"alerts":0,"watch":0,"events":0},
+ "version":"1.0.0"}
+```
+
+判读：`ok:true`、`db.daily ≥ 250`（回填完成）、`source` 为 `er-api` 或降级后的 `ecb`。
+容器自身的健康状态看 `docker compose ps` 是否为 `healthy`（compose 内置 healthcheck 调的就是该接口）。
+
+### 6.2 页面与接口
+
+```bash
+curl -s http://127.0.0.1:8787/ | grep -o '<title>[^<]*'   # <title>汇率转换 · FX Live
+curl -s http://127.0.0.1:8787/api/rates | head -c 200
+```
+
+### 6.3 SSE 推送
+
+```bash
+curl -N --max-time 4 http://127.0.0.1:8787/api/stream | head -3
+# retry: 4000
+# event: hello
+```
+
+经 Nginx 再验一次：`curl -N --max-time 4 https://fx.example.com/api/stream`，同样应立刻出现 `hello`；
+卡住无输出说明缓冲没关。
+
+### 6.4 回归与数据校验（可选）
+
+```bash
+npm run smoke                                  # 37 项接口/页面断言（默认打 127.0.0.1:8787）
+docker exec fx-dynamic node scripts/verify-rates.mjs   # 三家独立源交叉核对 163 个币种，退出码 0 为通过
+```
+
+## 7. 运维注意事项
+
+### 7.1 日志
+
+```bash
+docker logs -f --tail 100 fx-dynamic       # 应用日志（[poll] / [alert] / [backfill]）
+sudo tail -f /var/log/nginx/fx.error.log    # 反代错误
+```
+
+### 7.2 备份与恢复
+
+在线备份（SQLite backup API，不停服务），输出单文件快照：
+
+```bash
+docker exec fx-dynamic node scripts/backup.mjs
+# [backup] /data/backups/fx-20261204-121000.db (200.0 KB) integrity=ok daily=256 alerts=0
+```
+
+每日定时（`crontab -e`，默认保留 14 天）：
+
+```cron
+10 4 * * * docker exec fx-dynamic node scripts/backup.mjs >> /var/log/fx-backup.log 2>&1
+```
+
+恢复：
+
+```bash
+cd /srv/fx-dynamic
+docker compose stop fx
+sudo cp data/backups/fx-20261204-121000.db data/fx.db
+sudo rm -f data/fx.db-wal data/fx.db-shm
+sudo chown 10001:10001 data/fx.db
+docker compose start fx
+```
+
+### 7.3 升级与回滚
+
+```bash
+# 升级：保留旧镜像再重建
+docker image tag fx-dynamic:1.0.0 fx-dynamic:rollback
+cd /srv/fx-dynamic && git pull
 docker compose up -d --build
 curl -s http://127.0.0.1:8787/healthz
 ```
 
-`docker-compose.yml` 只把 8787 绑到 `127.0.0.1`，公网访问走 Nginx 反代：
-
 ```bash
-sudo cp deploy/nginx.conf /etc/nginx/conf.d/fx.conf
-sudo nginx -t && sudo systemctl reload nginx
+# 回滚
+cd /srv/fx-dynamic
+docker image tag fx-dynamic:rollback fx-dynamic:1.0.0
+docker compose up -d --no-build --force-recreate
 ```
 
-**SSE 必配**：`proxy_buffering off; proxy_read_timeout 1h;`（示例里已写好），否则事件会被 Nginx 缓存住，页面看着"不推送"。
+表结构使用 `CREATE TABLE IF NOT EXISTS`，升级不清数据；`data/` 在宿主目录，`git pull` 不会覆盖。
 
-### systemd（不用容器）
+### 7.4 端口与网络
 
-```ini
-# /etc/systemd/system/fx-dynamic.service
-[Unit]
-Description=FX Dynamic
-After=network-online.target
-Wants=network-online.target
+- 应用只监听 8787，默认绑定 `127.0.0.1`；对外统一走 Nginx 的 80/443。
+- 服务器需能出网访问 `open.er-api.com`、`api.frankfurter.dev`（HTTPS 443）。
+- 若前置 CDN/WAF，需放行 `text/event-stream` 且关闭响应缓冲，否则 SSE 会被拦截或延迟。
+- 反向代理的 `proxy_read_timeout` 要大于心跳间隔（心跳 25 秒，示例配 1 小时）。
 
-[Service]
-WorkingDirectory=/opt/fx-dynamic
-ExecStart=/usr/bin/node --disable-warning=ExperimentalWarning server.js
-Environment=PORT=8787 FX_DATA_DIR=/var/lib/fx-dynamic
-Restart=always
-RestartSec=3
-User=www-data
+### 7.5 数据与持久化
 
-[Install]
-WantedBy=multi-user.target
-```
+- 数据全部在 `/data`：`fx.db`（主库，WAL 模式）、`fx.db-wal`、`fx.db-shm`、`backups/`。
+- 备份/迁移必须连同 `-wal` 一起考虑；用 `scripts/backup.mjs` 生成的一致性快照可单文件拷走。
+- 单实例部署；SSE 连接与采集状态保存在进程内存，多副本需要额外的广播机制（当前未实现）。
 
-```bash
-sudo systemctl daemon-reload && sudo systemctl enable --now fx-dynamic
-```
+### 7.6 常见故障
 
-## 目录结构
+| 现象 | 原因 | 处理 |
+| --- | --- | --- |
+| 502 Bad Gateway | 容器未起或端口不符 | `docker compose ps`；`curl 127.0.0.1:8787/healthz` |
+| 页面数字不动、状态灯常亮“连接中” | SSE 被代理缓冲 | 确认 `/api/stream` 有 `proxy_buffering off` 与 `X-Accel-Buffering no` |
+| 启动即退出，日志 `SQLITE_CANTOPEN` | `/data` 属主不是 10001 | `chown -R 10001:10001 /srv/fx-dynamic/data` |
+| 币种只剩 30 个 | 主源超时，已降级 ECB | 查日志 `er-api:` 报错；检查服务器出网 |
+| `nginx -t` 报 `cannot load certificate` | 证书路径不对 | 按实际证书路径修改站点配置 |
+| 证书 90 天后失效 | 续期未 reload | 补 `--deploy-hook`，`certbot renew --dry-run` 验证 |
+| 页面时间差 8 小时 | 未设时区 | compose 中 `TZ: Asia/Shanghai` 后 `up -d` |
+| `port is already allocated` | 8787 被占用 | `ss -ltnp \| grep 8787` |
+| 磁盘占用异常 | 数据写在系统盘 | volume 改到数据盘并迁移 `fx.db` |
 
-```
-fx-dynamic/
-├─ server.js              # HTTP 入口、路由、静态资源、cookie/限流
-├─ src/
-│  ├─ config.js           # 端口、采集间隔、行情板货币对、时间范围
-│  ├─ db.js               # node:sqlite schema 与全部查询
-│  ├─ provider.js         # er-api / Frankfurter 抓取与归一化
-│  ├─ service.js          # 采集循环、降级合并、提醒判定、SSE 广播、历史
-│  ├─ currency.js         # 币种元数据、交叉汇率、格式化
-│  └─ views.js            # SSR 模板（首屏直出 + 内联 sparkline）
-├─ public/assets/         # app.css / app.js（原生 JS，无构建）
-├─ scripts/smoke.mjs      # 端到端验收（37 项）
-├─ scripts/sse-check.mjs   # SSE 推送链路验证
-├─ scripts/backup.mjs      # 在线备份（sqlite backup API）
-├─ scripts/verify-rates.mjs # 多源交叉核对（覆盖率 + 偏差 + 异常币种）
-├─ docs/部署手册.md         # 生产部署 runbook（通用版，可直接公开）
-├─ docs/assets/            # README 预览图
-├─ docs/币种清单.md         # 163 种清单 + 下架原因与判定规则
-├─ deploy/nginx.conf      # 反代示例（含 SSE 配置）
-├─ Dockerfile / docker-compose.yml
-└─ data/fx.db             # 运行时生成，记得备份/挂卷
-```
+## 8. 关键路径
 
-## 已知限制
+| 路径 | 说明 |
+| --- | --- |
+| `/srv/fx-dynamic` | 代码目录（`git pull` 更新） |
+| `/srv/fx-dynamic/data/fx.db` | SQLite 主库 |
+| `/srv/fx-dynamic/data/backups/` | 备份快照 |
+| `/srv/fx-dynamic/scripts/backup.mjs` | 在线备份脚本 |
+| `/srv/fx-dynamic/deploy/nginx.conf` | 反代示例（含 SSE 配置） |
+| `/srv/fx-dynamic/docs/部署手册.md` | 完整部署 runbook |
 
-1. **上游粒度是天**。`open.er-api.com` 与 ECB 都按交易日更新，所以"实时"指的是本站每 15 分钟去取一次；一天之内数字通常不变，1D 图是一条阶梯线，这是数据源决定的，不是推送坏了。
-2. **ECB 只有 30 种货币有历史**。超出范围的货币对（如 AED）走势需本站自行积累，页面会提示"需由本站采集逐步积累"。
-3. **提醒是服务端判定 + SSE 下发**，页面关闭也能在服务端命中并落库，但要收到浏览器通知仍需页面打开（或用 `events` 表接企业微信/邮件网关）。
-4. **单进程内存态**。SSE 连接、采集状态都在进程内；多副本部署需要把广播换成 Redis Pub/Sub，当前规模（单机）不需要。
-5. **上游个别币种数据不可靠，已做下架处理**。`npm run verify:rates` 会用 ECB / fawazahmed0 / floatrates
-   三家交叉核对 163 个币种：`ZWG`、`ZWL` 上游返回占位值 `2.0`（实际 ZWG ≈ 26.7）、`SDG` 与独立源长期
-   偏离约 15%，这三个已在 `src/provider.js` 的 `QUARANTINE` 清单里统一过滤（加一行即可增删）。
-   剩余 `IRR` 属官方价 vs 市场价双轨（−5%），保留官方口径并在核对脚本里标为"已知差异"。
-   其余币种偏差中位数 0.1% 量级。完整清单与逐条原因见 [docs/币种清单.md](docs/币种清单.md)。
-6. `node:sqlite` 在 Node 22 仍标记 experimental，启动脚本已用 `--disable-warning` 静音；接口稳定，官方承诺在 24 转正。
-
-## 许可证
+## 9. 许可证
 
 [MIT](LICENSE) © 2026 MinaMiKune

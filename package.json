@@ -4,6 +4,14 @@
   "private": true,
   "type": "module",
   "description": "汇率转换（FX Dynamic）：Node 22 零依赖 SSR + SQLite 时序库 + SSE 实时推送",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/MinaMiKune/fx-dynamic.git"
+  },
+  "homepage": "https://github.com/MinaMiKune/fx-dynamic#readme",
+  "bugs": {
+    "url": "https://github.com/MinaMiKune/fx-dynamic/issues"
+  },
   "engines": {
     "node": ">=22.5.0"
   },

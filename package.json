@@ -1,0 +1,18 @@
+{
+  "name": "fx-dynamic",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "汇率转换（FX Dynamic）：Node 22 零依赖 SSR + SQLite 时序库 + SSE 实时推送",
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "scripts": {
+    "start": "node --disable-warning=ExperimentalWarning server.js",
+    "dev": "node --disable-warning=ExperimentalWarning --watch server.js",
+    "smoke": "node scripts/smoke.mjs",
+    "test:sse": "node scripts/sse-check.mjs",
+    "verify:rates": "node scripts/verify-rates.mjs"
+  },
+  "dependencies": {}
+}

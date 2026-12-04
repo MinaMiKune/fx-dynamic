@@ -1,0 +1,11 @@
+node_modules/
+
+# 运行期数据：只保留占位文件，库/备份/日志都不入库
+data/*
+!data/.gitkeep
+
+server.log
+.shots/
+.chrome-profile/
+.DS_Store
+*.local

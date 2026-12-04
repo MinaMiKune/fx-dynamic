@@ -1,0 +1,8 @@
+node_modules
+data
+.shots
+.chrome-profile
+server.log
+.git
+.gitignore
+*.md

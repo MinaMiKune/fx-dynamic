@@ -7,6 +7,17 @@
 
 本文只覆盖部署与运维。架构说明、接口清单看代码。
 
+## 界面预览
+
+<p align="center">
+  <img src="docs/assets/preview-desktop.jpg" width="68%" alt="桌面端：SSE 连接状态、实时牌价与走势图">
+  &nbsp;&nbsp;
+  <img src="docs/assets/preview-mobile.jpg" width="19%" alt="移动端：转换器、行情板与提醒">
+</p>
+<p align="center">
+  <sub>桌面端：连接状态 · 实时牌价 · 走势图　｜　移动端：转换器 · 行情板 · 提醒</sub>
+</p>
+
 ## 1. 运行环境要求
 
 | 项目 | 要求 |
